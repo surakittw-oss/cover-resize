@@ -1248,6 +1248,7 @@ if (typeof heic2any === 'undefined') {
     margin-top: 12px;
     justify-content: center;
   }
+  .crop-zoom-bar.hidden { display: none; }
   .crop-zoom-btn {
     appearance: none;
     background: var(--bg);
@@ -1300,16 +1301,25 @@ if (typeof heic2any === 'undefined') {
     color: var(--ink);
   }
 
-  /* scrollable crop stage when zoomed */
-  .crop-stage.zoomed {
-    overflow: auto;
-    max-height: min(480px, 60vh);
-    scrollbar-width: thin;
-    scrollbar-color: var(--line) transparent;
+  /* Instagram-style zoom crop: fixed frame + image moves behind */
+  .crop-stage.zoom-crop {
+    overflow: hidden;
+    cursor: grab;
+    display: block;
+    margin: 0 auto;
+    border: 2px solid rgba(255,255,255,0.8);
+    box-shadow: 0 0 0 9999px rgba(0,0,0,0.55), 0 4px 16px -4px rgba(0,0,0,0.2);
+    border-radius: 4px;
+    touch-action: none;
   }
-  .crop-stage.zoomed::-webkit-scrollbar { width: 6px; height: 6px; }
-  .crop-stage.zoomed::-webkit-scrollbar-track { background: transparent; }
-  .crop-stage.zoomed::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
+  .crop-stage.zoom-crop:active { cursor: grabbing; }
+  .crop-stage.zoom-crop img {
+    position: absolute;
+    max-width: none !important;
+    max-height: none !important;
+    pointer-events: none;
+    will-change: left, top, width, height;
+  }
 
   .crop-hint {
     margin-top: 8px;
@@ -3047,9 +3057,9 @@ const state = {
 
   // crop editor display state
   displayScale: 1,          // image px to display px
-  cropZoom: 1,              // 1 = fit, up to 5
-  cropBaseW: 0,             // display px at zoom=1
-  cropBaseH: 0,
+  cropZoom: 1,              // 1 = fit in frame, >1 = zoomed in
+  cropPanX: 0,              // -1..1 normalized pan offset
+  cropPanY: 0,
 
   // logo branding
   logoEnabled: false,
@@ -3309,7 +3319,7 @@ el.cropModeSeg.forEach(btn => {
     } else if (state.cropMode === 'focal') {
       el.cropModeHint.textContent = 'คลิกบนภาพเพื่อปักจุดสำคัญที่ต้องไม่ตัด';
     } else {
-      el.cropModeHint.textContent = 'ลากกรอบเพื่อเลือกพื้นที่ที่ต้องการ';
+      el.cropModeHint.textContent = 'ซูมเข้า/ออก + ลากเลื่อนรูปภายในกรอบ';
     }
     if (state.img) render();
   });
@@ -3378,29 +3388,8 @@ function setupCropInteraction() {
       state.cropRect = computeCropFromFocal();
       render();
     };
-  } else if (state.cropMode === 'manual') {
-    const start = (clientX, clientY, target) => {
-      const rect = el.cropImg.getBoundingClientRect();
-      const isHandle = target.classList.contains('handle');
-      drag = {
-        type: isHandle ? 'resize-' + target.dataset.corner : 'move',
-        startMX: clientX - rect.left,
-        startMY: clientY - rect.top,
-        startRect: { ...state.cropRect }
-      };
-      e_prevent();
-    };
-    function e_prevent() {}
-
-    el.cropStage.onmousedown = e => {
-      e.preventDefault();
-      start(e.clientX, e.clientY, e.target);
-    };
-    el.cropStage.ontouchstart = e => {
-      const t = e.touches[0];
-      start(t.clientX, t.clientY, e.target);
-    };
   }
+  // manual mode: zoom/pan handled by separate handlers (zoomPanDrag in crop zoom section)
 }
 
 window.addEventListener('mousemove', e => { if (drag) onDragMove(e.clientX, e.clientY); });
@@ -3930,7 +3919,34 @@ function updateStats(blob) {
 
 // ============ CROP OVERLAY ============
 function drawCropOverlay() {
+  if (!state.cropRect && state.cropMode !== 'manual') return;
+
+  // manual mode uses zoom-crop editor
+  const zoomBar = document.querySelector('.crop-zoom-bar');
+  if (state.cropMode === 'manual') {
+    if (zoomBar) zoomBar.classList.remove('hidden');
+    el.cropOverlay.style.display = 'none';
+    renderZoomCropEditor();
+    return;
+  }
+
+  // focal / smart mode: regular overlay
+  if (zoomBar) zoomBar.classList.add('hidden');
+  el.cropOverlay.style.display = '';
+  el.cropStage.classList.remove('zoom-crop');
+  el.cropStage.style.width = '';
+  el.cropStage.style.height = '';
+  el.cropStage.style.position = '';
+  el.cropImg.style.position = '';
+  el.cropImg.style.width = '';
+  el.cropImg.style.height = '';
+  el.cropImg.style.left = '';
+  el.cropImg.style.top = '';
+  el.cropImg.style.maxWidth = '';
+  el.cropImg.style.maxHeight = '';
+
   if (!state.cropRect) return;
+
   // wait for image to be rendered
   requestAnimationFrame(() => {
     const imgRect = el.cropImg.getBoundingClientRect();
@@ -3952,14 +3968,6 @@ function drawCropOverlay() {
     frame.style.width = (r.w * s) + 'px';
     frame.style.height = (r.h * s) + 'px';
 
-    if (state.cropMode === 'manual') {
-      ['tl','tr','bl','br'].forEach(corner => {
-        const h = document.createElement('div');
-        h.className = 'handle ' + corner;
-        h.dataset.corner = corner;
-        frame.appendChild(h);
-      });
-    }
     el.cropOverlay.appendChild(frame);
 
     // focal dot
@@ -3977,127 +3985,187 @@ function drawCropOverlay() {
     } else if (state.cropMode === 'focal') {
       el.cropHint.textContent = 'คลิกที่อื่นเพื่อย้ายจุดโฟกัส';
     } else if (state.cropMode === 'manual') {
-      el.cropHint.textContent = 'ลากกรอบเพื่อย้าย หรือลากมุมเพื่อย่อ/ขยาย';
+      el.cropHint.textContent = 'ลากเลื่อนรูปในกรอบ · เลื่อน wheel หรือใช้ slider เพื่อซูม';
     }
   });
 }
 
-// ============ CROP ZOOM ============
-function setCropZoom(newZoom, centerX, centerY) {
-  const oldZoom = state.cropZoom;
-  newZoom = Math.max(1, Math.min(5, Math.round(newZoom * 100) / 100));
-  if (newZoom === oldZoom) return;
-  state.cropZoom = newZoom;
-
-  // compute base size (image display size at zoom=1)
-  if (!state.cropBaseW || !state.cropBaseH) {
-    // measure current img display size (should be at zoom=1)
-    const imgRect = el.cropImg.getBoundingClientRect();
-    state.cropBaseW = imgRect.width;
-    state.cropBaseH = imgRect.height;
-  }
-
-  const z = state.cropZoom;
-  const img = el.cropImg;
-
-  // set explicit size on img
-  img.style.maxWidth = 'none';
-  img.style.maxHeight = 'none';
-  img.style.width = (state.cropBaseW * z) + 'px';
-  img.style.height = (state.cropBaseH * z) + 'px';
-
-  // overlay matches img
-  el.cropOverlay.style.width = (state.cropBaseW * z) + 'px';
-  el.cropOverlay.style.height = (state.cropBaseH * z) + 'px';
-
-  // logo overlay
-  const logoOvr = document.getElementById('crop-logo-overlay');
-  if (logoOvr) {
-    logoOvr.style.width = (state.cropBaseW * z) + 'px';
-    logoOvr.style.height = (state.cropBaseH * z) + 'px';
-  }
-
-  // make crop-stage scrollable when zoomed
-  if (z > 1) {
-    el.cropStage.classList.add('zoomed');
-    el.cropStage.style.maxWidth = state.cropBaseW + 'px';
-
-    // scroll to keep center point visible
-    if (centerX !== undefined && centerY !== undefined) {
-      const stageRect = el.cropStage.getBoundingClientRect();
-      // center point in new zoomed content
-      const scaleFactor = z / oldZoom;
-      const newScrollX = (el.cropStage.scrollLeft + centerX - stageRect.left) * scaleFactor - (centerX - stageRect.left);
-      const newScrollY = (el.cropStage.scrollTop + centerY - stageRect.top) * scaleFactor - (centerY - stageRect.top);
-      el.cropStage.scrollLeft = newScrollX;
-      el.cropStage.scrollTop = newScrollY;
-    }
-  } else {
-    el.cropStage.classList.remove('zoomed');
-    el.cropStage.style.maxWidth = '';
-    img.style.maxWidth = '100%';
-    img.style.maxHeight = 'min(480px, 60vh)';
-    img.style.width = '';
-    img.style.height = '';
-    el.cropOverlay.style.width = '';
-    el.cropOverlay.style.height = '';
-    if (logoOvr) { logoOvr.style.width = ''; logoOvr.style.height = ''; }
-  }
-
-  // update displayScale
-  state.displayScale = (state.cropBaseW * z) / state.img.naturalWidth;
-
-  // update UI
-  el.cropZoomSlider.value = Math.round(z * 100);
-  el.cropZoomNum.textContent = Math.round(z * 100) + '%';
-  el.cropZoomOut.disabled = z <= 1;
-
-  // redraw overlay
-  drawCropOverlay();
-  renderLogoOnEditors();
-}
+// ============ CROP ZOOM (Instagram-style: fixed frame + zoom/pan image) ============
 
 function resetCropZoom() {
   state.cropZoom = 1;
-  state.cropBaseW = 0;
-  state.cropBaseH = 0;
-  el.cropStage.classList.remove('zoomed');
-  el.cropStage.style.maxWidth = '';
-  el.cropImg.style.maxWidth = '';
-  el.cropImg.style.maxHeight = '';
+  state.cropPanX = 0;
+  state.cropPanY = 0;
+  el.cropStage.classList.remove('zoom-crop');
+  el.cropStage.style.width = '';
+  el.cropStage.style.height = '';
+  el.cropStage.style.position = '';
+  el.cropImg.style.position = '';
   el.cropImg.style.width = '';
   el.cropImg.style.height = '';
+  el.cropImg.style.left = '';
+  el.cropImg.style.top = '';
+  el.cropImg.style.maxWidth = '';
+  el.cropImg.style.maxHeight = '';
   el.cropOverlay.style.width = '';
   el.cropOverlay.style.height = '';
   el.cropZoomSlider.value = 100;
   el.cropZoomNum.textContent = '100%';
 }
 
+function renderZoomCropEditor() {
+  if (!state.img || state.fitMode !== 'crop' || state.cropMode !== 'manual') return;
+
+  const [W, H] = state.outSize;
+  const aspect = W / H;
+  const iw = state.img.naturalWidth;
+  const ih = state.img.naturalHeight;
+
+  // frame display size (fits in editor area)
+  const editorMaxW = Math.min(700, window.innerWidth - 80);
+  const editorMaxH = Math.min(480, window.innerHeight * 0.55);
+  let frameW, frameH;
+  if (editorMaxW / editorMaxH > aspect) {
+    frameH = editorMaxH;
+    frameW = frameH * aspect;
+  } else {
+    frameW = editorMaxW;
+    frameH = frameW / aspect;
+  }
+
+  // apply zoom-crop mode
+  el.cropStage.classList.add('zoom-crop');
+  el.cropStage.style.width = Math.round(frameW) + 'px';
+  el.cropStage.style.height = Math.round(frameH) + 'px';
+  el.cropStage.style.position = 'relative';
+
+  // at zoom=1: image fits entirely in frame (contain-fit)
+  const baseScale = Math.min(frameW / iw, frameH / ih);
+  const z = state.cropZoom;
+  const imgDispW = iw * baseScale * z;
+  const imgDispH = ih * baseScale * z;
+
+  // pan range (how far image can shift from center)
+  const maxPanX = Math.max(0, (imgDispW - frameW) / 2);
+  const maxPanY = Math.max(0, (imgDispH - frameH) / 2);
+  const panPxX = state.cropPanX * maxPanX;
+  const panPxY = state.cropPanY * maxPanY;
+
+  // image position (centered + pan offset)
+  const imgX = (frameW - imgDispW) / 2 - panPxX;
+  const imgY = (frameH - imgDispH) / 2 - panPxY;
+
+  el.cropImg.style.position = 'absolute';
+  el.cropImg.style.maxWidth = 'none';
+  el.cropImg.style.maxHeight = 'none';
+  el.cropImg.style.width = Math.round(imgDispW) + 'px';
+  el.cropImg.style.height = Math.round(imgDispH) + 'px';
+  el.cropImg.style.left = Math.round(imgX) + 'px';
+  el.cropImg.style.top = Math.round(imgY) + 'px';
+
+  // hide regular crop overlay (we don't need it — the frame IS the crop)
+  el.cropOverlay.innerHTML = '';
+  el.cropOverlay.style.display = 'none';
+
+  // compute cropRect from visible frame portion
+  const scaleToImg = iw / imgDispW;
+  const cropX = -imgX * scaleToImg;
+  const cropY = -imgY * scaleToImg;
+  const cropW = frameW * scaleToImg;
+  const cropH = frameH * scaleToImg;
+
+  state.cropRect = {
+    x: clamp(cropX, 0, iw - cropW),
+    y: clamp(cropY, 0, ih - cropH),
+    w: Math.min(cropW, iw),
+    h: Math.min(cropH, ih),
+  };
+
+  // update UI
+  el.cropZoomSlider.value = Math.round(z * 100);
+  el.cropZoomNum.textContent = Math.round(z * 100) + '%';
+  el.cropZoomOut.disabled = z <= 1;
+}
+
+function setZoomCrop(newZoom) {
+  newZoom = Math.max(1, Math.min(5, Math.round(newZoom * 100) / 100));
+  state.cropZoom = newZoom;
+  // clamp pan to valid range at new zoom
+  clampZoomPan();
+  renderZoomCropEditor();
+  // debounce full render
+  clearTimeout(setZoomCrop._t);
+  setZoomCrop._t = setTimeout(() => render(false), 150);
+}
+
+function clampZoomPan() {
+  // at zoom=1 pan must be 0; at higher zoom pan range increases
+  if (state.cropZoom <= 1) {
+    state.cropPanX = 0;
+    state.cropPanY = 0;
+    return;
+  }
+  state.cropPanX = clamp(state.cropPanX, -1, 1);
+  state.cropPanY = clamp(state.cropPanY, -1, 1);
+}
+
 // --- zoom button handlers ---
-el.cropZoomIn.addEventListener('click', () => {
-  setCropZoom(state.cropZoom + 0.25);
-});
-el.cropZoomOut.addEventListener('click', () => {
-  setCropZoom(state.cropZoom - 0.25);
-});
-el.cropZoomSlider.addEventListener('input', e => {
-  setCropZoom(parseInt(e.target.value) / 100);
-});
+el.cropZoomIn.addEventListener('click', () => setZoomCrop(state.cropZoom + 0.25));
+el.cropZoomOut.addEventListener('click', () => setZoomCrop(state.cropZoom - 0.25));
+el.cropZoomSlider.addEventListener('input', e => setZoomCrop(parseInt(e.target.value) / 100));
 el.cropZoomFit.addEventListener('click', () => {
-  setCropZoom(1);
+  state.cropPanX = 0;
+  state.cropPanY = 0;
+  setZoomCrop(1);
 });
 
-// --- scroll wheel zoom ---
+// --- scroll wheel zoom on crop stage ---
 el.cropStage.addEventListener('wheel', e => {
-  // only zoom when in crop mode
-  if (state.fitMode !== 'crop') return;
-  if (state.cropMode !== 'focal' && state.cropMode !== 'manual') return;
-
+  if (state.fitMode !== 'crop' || state.cropMode !== 'manual') return;
   e.preventDefault();
-  const delta = -e.deltaY * 0.001;
-  const newZoom = state.cropZoom * (1 + delta * 3);
-  setCropZoom(newZoom, e.clientX, e.clientY);
+  const delta = -e.deltaY * 0.002;
+  setZoomCrop(state.cropZoom * (1 + delta));
 }, { passive: false });
+
+// --- drag to pan (manual zoom crop mode) ---
+let zoomPanDrag = null;
+
+el.cropStage.addEventListener('mousedown', e => {
+  if (state.fitMode !== 'crop' || state.cropMode !== 'manual') return;
+  if (state.cropZoom <= 1) return;
+  e.preventDefault();
+  zoomPanDrag = { startX: e.clientX, startY: e.clientY, startPanX: state.cropPanX, startPanY: state.cropPanY };
+});
+el.cropStage.addEventListener('touchstart', e => {
+  if (state.fitMode !== 'crop' || state.cropMode !== 'manual') return;
+  if (state.cropZoom <= 1) return;
+  const t = e.touches[0];
+  zoomPanDrag = { startX: t.clientX, startY: t.clientY, startPanX: state.cropPanX, startPanY: state.cropPanY };
+  e.preventDefault();
+}, { passive: false });
+
+function onZoomPanMove(clientX, clientY) {
+  if (!zoomPanDrag) return;
+  const stageRect = el.cropStage.getBoundingClientRect();
+  if (stageRect.width === 0) return;
+  // delta in normalized pan units (relative to frame size)
+  const dx = (clientX - zoomPanDrag.startX) / stageRect.width * 2;
+  const dy = (clientY - zoomPanDrag.startY) / stageRect.height * 2;
+  state.cropPanX = clamp(zoomPanDrag.startPanX - dx, -1, 1);
+  state.cropPanY = clamp(zoomPanDrag.startPanY - dy, -1, 1);
+  renderZoomCropEditor();
+}
+
+window.addEventListener('mousemove', e => { if (zoomPanDrag) onZoomPanMove(e.clientX, e.clientY); });
+window.addEventListener('touchmove', e => {
+  if (zoomPanDrag && e.touches[0]) { onZoomPanMove(e.touches[0].clientX, e.touches[0].clientY); e.preventDefault(); }
+}, { passive: false });
+window.addEventListener('mouseup', () => {
+  if (zoomPanDrag) { zoomPanDrag = null; render(false); }
+});
+window.addEventListener('touchend', () => {
+  if (zoomPanDrag) { zoomPanDrag = null; render(false); }
+});
 
 // recalculate overlay on window resize
 window.addEventListener('resize', () => {
