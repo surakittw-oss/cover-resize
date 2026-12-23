@@ -1949,6 +1949,7 @@ if (typeof heic2any === 'undefined') {
     <div class="login-button-wrap">
       <div id="g_id_signin"></div>
     </div>
+    <p style="margin-top:12px;font-size:12px;opacity:.6">กดปุ่มแล้วไม่มีอะไรขึ้น? ให้อนุญาตป๊อปอัปและการลงชื่อเข้าใช้ของบุคคลที่สามสำหรับเว็บนี้</p>
 
     <div class="login-loading hidden" id="login-loading">
       <div class="spinner"></div>
@@ -2985,6 +2986,7 @@ function initGoogleAuth() {
     auto_select: true,
     cancel_on_tap_outside: false,
     use_fedcm_for_prompt: true,
+    use_fedcm_for_button: true,
   });
 
   // render the button
